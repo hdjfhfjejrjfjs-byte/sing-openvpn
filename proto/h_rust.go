@@ -17,6 +17,9 @@ import "C"
 import (
 	"bytes"
 	"encoding/binary"
+	"runtime"
+	"sync"
+	"time"
 	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -247,4 +250,237 @@ func (p *Packet) Bytes() ([]byte, error) {
 		return []byte{}, nil
 	}
 	return res, nil
+}
+
+// =========================================================================
+// Reliable Control Channel State Machines (replaces reliable.go)
+// =========================================================================
+
+const (
+	ReliableSendBufferSize          = 6
+	ReliableReceiveBufferSize       = 12
+	MaximumAcknowledgmentsPerPacket = 4
+	AcknowledgmentSetCapacity       = 8
+	InitialRetransmissionTimeout    = 2 * time.Second
+	MaximumRetransmissionTimeout    = 60 * time.Second
+	RecommendedSenderWakeupPeriod   = 60 * time.Second
+	FastRetransmissionACKThreshold  = 3
+)
+
+func rsUnpackPacketIDs(raw []byte) []PacketID {
+	if len(raw) == 0 {
+		return nil
+	}
+	n := len(raw) / 4
+	out := make([]PacketID, n)
+	for i := 0; i < n; i++ {
+		out[i] = PacketID(binary.LittleEndian.Uint32(raw[i*4 : i*4+4]))
+	}
+	return out
+}
+
+type rsRelOutCore struct {
+	h C.uintptr_t
+}
+
+func freeRelOutCore(h C.uintptr_t) {
+	if h != 0 {
+		C.hiddify_ovpn_rel_out_free(h)
+	}
+}
+
+type OutgoingReliableState struct {
+	access  sync.Mutex
+	core    *rsRelOutCore
+	packets map[PacketID]*Packet
+}
+
+func NewOutgoingReliableState() *OutgoingReliableState {
+	h := C.hiddify_ovpn_rel_out_new()
+	core := &rsRelOutCore{h: h}
+	runtime.AddCleanup(core, freeRelOutCore, h)
+	return &OutgoingReliableState{
+		core:    core,
+		packets: make(map[PacketID]*Packet, ReliableSendBufferSize),
+	}
+}
+
+func (s *OutgoingReliableState) InsertOutgoingPacket(
+	maximumAcknowledgments int,
+	newPacket func(acknowledgmentIDs []PacketID) (*Packet, error),
+) (*Packet, error) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if C.hiddify_ovpn_rel_out_has_capacity(s.core.h) == 0 {
+		runtime.KeepAlive(s.core)
+		return nil, nil
+	}
+	acknowledgmentIDs := s.takeAcknowledgmentIDsLocked(maximumAcknowledgments)
+	packet, err := newPacket(acknowledgmentIDs)
+	if err != nil {
+		s.returnAcknowledgmentIDsLocked(acknowledgmentIDs)
+		return nil, err
+	}
+	C.hiddify_ovpn_rel_out_insert(s.core.h, C.uint32_t(packet.ID))
+	runtime.KeepAlive(s.core)
+	s.packets[packet.ID] = packet
+	return packet, nil
+}
+
+func (s *OutgoingReliableState) OnIncomingPacket(packet *Packet) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	var ackPtr *C.uint32_t
+	var acks []uint32
+	if len(packet.AcknowledgmentIDs) > 0 {
+		acks = make([]uint32, len(packet.AcknowledgmentIDs))
+		for i, id := range packet.AcknowledgmentIDs {
+			acks[i] = uint32(id)
+		}
+		ackPtr = (*C.uint32_t)(unsafe.Pointer(&acks[0]))
+	}
+	var outRemoved C.HiddifyBuf
+	C.hiddify_ovpn_rel_out_on_incoming(
+		s.core.h,
+		C.uint8_t(packet.Opcode),
+		C.uint32_t(packet.ID),
+		ackPtr,
+		C.size_t(len(acks)),
+		&outRemoved,
+	)
+	runtime.KeepAlive(s.core)
+	for _, id := range rsUnpackPacketIDs(rsTakeBytes(outRemoved)) {
+		delete(s.packets, id)
+	}
+}
+
+func (s *OutgoingReliableState) PendingAcknowledgmentCount() int {
+	s.access.Lock()
+	defer s.access.Unlock()
+	n := int(C.hiddify_ovpn_rel_out_pending_ack_count(s.core.h))
+	runtime.KeepAlive(s.core)
+	return n
+}
+
+func (s *OutgoingReliableState) TakeAcknowledgmentIDs(maximumCount int) []PacketID {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return s.takeAcknowledgmentIDsLocked(maximumCount)
+}
+
+func (s *OutgoingReliableState) ReturnAcknowledgmentIDs(acknowledgmentIDs []PacketID) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.returnAcknowledgmentIDsLocked(acknowledgmentIDs)
+}
+
+func (s *OutgoingReliableState) takeAcknowledgmentIDsLocked(maximumCount int) []PacketID {
+	if maximumCount <= 0 {
+		return nil
+	}
+	var outAcks C.HiddifyBuf
+	C.hiddify_ovpn_rel_out_take_acks(s.core.h, C.size_t(maximumCount), &outAcks)
+	runtime.KeepAlive(s.core)
+	return rsUnpackPacketIDs(rsTakeBytes(outAcks))
+}
+
+func (s *OutgoingReliableState) returnAcknowledgmentIDsLocked(acknowledgmentIDs []PacketID) {
+	if len(acknowledgmentIDs) == 0 {
+		return
+	}
+	acks := make([]uint32, len(acknowledgmentIDs))
+	for i, id := range acknowledgmentIDs {
+		acks[i] = uint32(id)
+	}
+	C.hiddify_ovpn_rel_out_return_acks(
+		s.core.h,
+		(*C.uint32_t)(unsafe.Pointer(&acks[0])),
+		C.size_t(len(acks)),
+	)
+	runtime.KeepAlive(s.core)
+}
+
+func (s *OutgoingReliableState) HasInFlightPackets() bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	ok := C.hiddify_ovpn_rel_out_has_in_flight(s.core.h) != 0
+	runtime.KeepAlive(s.core)
+	return ok
+}
+
+func (s *OutgoingReliableState) PacketsReadyToSend(now time.Time) []*Packet {
+	s.access.Lock()
+	defer s.access.Unlock()
+	var outIDs C.HiddifyBuf
+	C.hiddify_ovpn_rel_out_packets_ready(s.core.h, C.int64_t(now.UnixNano()), &outIDs)
+	runtime.KeepAlive(s.core)
+	ids := rsUnpackPacketIDs(rsTakeBytes(outIDs))
+	if len(ids) == 0 {
+		return nil
+	}
+	ready := make([]*Packet, 0, len(ids))
+	for _, id := range ids {
+		if pkt, ok := s.packets[id]; ok {
+			ready = append(ready, pkt)
+		}
+	}
+	return ready
+}
+
+type rsRelInCore struct {
+	h C.uintptr_t
+}
+
+func freeRelInCore(h C.uintptr_t) {
+	if h != 0 {
+		C.hiddify_ovpn_rel_in_free(h)
+	}
+}
+
+type IncomingReliableState struct {
+	access  sync.Mutex
+	core    *rsRelInCore
+	packets map[PacketID]*Packet
+}
+
+func NewIncomingReliableState() *IncomingReliableState {
+	h := C.hiddify_ovpn_rel_in_new()
+	core := &rsRelInCore{h: h}
+	runtime.AddCleanup(core, freeRelInCore, h)
+	return &IncomingReliableState{
+		core:    core,
+		packets: make(map[PacketID]*Packet, ReliableReceiveBufferSize),
+	}
+}
+
+func (s *IncomingReliableState) TryInsertIncomingPacket(packet *Packet) bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	ok := C.hiddify_ovpn_rel_in_try_insert(s.core.h, C.uint32_t(packet.ID)) != 0
+	runtime.KeepAlive(s.core)
+	if !ok {
+		return false
+	}
+	s.packets[packet.ID] = packet
+	return true
+}
+
+func (s *IncomingReliableState) NextOrderedSequence() []*Packet {
+	s.access.Lock()
+	defer s.access.Unlock()
+	var outIDs C.HiddifyBuf
+	C.hiddify_ovpn_rel_in_next_ordered(s.core.h, &outIDs)
+	runtime.KeepAlive(s.core)
+	ids := rsUnpackPacketIDs(rsTakeBytes(outIDs))
+	if len(ids) == 0 {
+		return nil
+	}
+	ready := make([]*Packet, 0, len(ids))
+	for _, id := range ids {
+		if pkt, ok := s.packets[id]; ok {
+			delete(s.packets, id)
+			ready = append(ready, pkt)
+		}
+	}
+	return ready
 }

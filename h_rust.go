@@ -239,6 +239,10 @@ func rsDecompressLZOBlock(compressedBlock []byte, maxOut int) ([]byte, error) {
 	return rsTakeBytes(out), nil
 }
 
+func decompressLZOBlock(compressedBlock []byte) ([]byte, error) {
+	return rsDecompressLZOBlock(compressedBlock, openVPNLZOMaxDecompressedSize)
+}
+
 // =========================================================================
 // 4. Data Channel Fragmentation (replaces data_channel_fragmentation.go)
 // =========================================================================
@@ -1310,4 +1314,179 @@ func pkcs7Unpad(payload []byte, blockSize int) ([]byte, error) {
 		return []byte{}, nil
 	}
 	return res, nil
+}
+
+// =========================================================================
+// 10. Unified Data Framing (Compression + Fragmentation) & MSS Clamp
+//     (replaces data_channel_compression.go and mss_clamp.go)
+// =========================================================================
+
+const (
+	openVPNLZOCompressByte    = 0x66
+	openVPNLZ4CompressByte    = 0x69
+	openVPNNoCompressByte     = 0xfa
+	openVPNNoCompressByteSwap = 0xfb
+
+	openVPNCompressV2IndicatorByte = 0x50
+	openVPNCompressV2SubTypeNone   = 0x00
+	openVPNCompressV2SubTypeLZ4    = 0x01
+
+	openVPNLZOMaxDecompressedSize = 1 << 16
+	openVPNLZ4MaxDecompressedSize = 1 << 16
+	openVPNCompressionThreshold   = 100
+
+	ipHeaderVersionIPv4 = 4
+	ipHeaderVersionIPv6 = 6
+	ipv4HeaderMinLength = 20
+	ipv6HeaderLength    = 40
+	ipProtocolTCP       = 6
+	udpHeaderLength     = 8
+	tcpHeaderMinLength  = 20
+)
+
+type rsFramingHandle struct {
+	h C.uintptr_t
+}
+
+func freeFramingHandle(h C.uintptr_t) {
+	if h != 0 {
+		C.hiddify_ovpn_framing_free(h)
+	}
+}
+
+func (f *dataChannelFraming) ensureFramingCoreLocked() *rsFramingHandle {
+	if f.framingCore == nil {
+		var swapFlag, adaptiveFlag, compOutFlag C.uint8_t
+		if f.compression.swap {
+			swapFlag = 1
+		}
+		if f.compression.adaptive {
+			adaptiveFlag = 1
+		}
+		if f.compressOutbound {
+			compOutFlag = 1
+		}
+		h := C.hiddify_ovpn_framing_new(
+			C.uint8_t(f.compression.algorithm),
+			swapFlag,
+			adaptiveFlag,
+			compOutFlag,
+			C.int32_t(f.fragmentSize),
+			C.uint32_t(f.outgoingSequence),
+			C.int64_t(f.reassemblyTimeout),
+			C.size_t(f.reassemblyMaxBytes),
+			C.size_t(f.reassemblyMaxPacketBytes),
+		)
+		c := &rsFramingHandle{h: h}
+		runtime.AddCleanup(c, freeFramingHandle, h)
+		f.framingCore = c
+	} else {
+		C.hiddify_ovpn_framing_set_limits(
+			f.framingCore.h,
+			C.int64_t(f.reassemblyTimeout),
+			C.size_t(f.reassemblyMaxBytes),
+			C.size_t(f.reassemblyMaxPacketBytes),
+		)
+	}
+	return f.framingCore
+}
+
+func (f *dataChannelFraming) rsEncode(payload []byte, fragmentSize int) ([][]byte, error) {
+	f.access.Lock()
+	defer f.access.Unlock()
+	c := f.ensureFramingCoreLocked()
+	pp, pl := rsBytesPtr(payload)
+	var outPacked, oErr C.HiddifyBuf
+	rc := C.hiddify_ovpn_framing_encode(
+		c.h,
+		pp,
+		pl,
+		C.int32_t(fragmentSize),
+		C.int64_t(time.Now().UnixNano()),
+		&outPacked,
+		&oErr,
+	)
+	runtime.KeepAlive(c)
+	if rc != 0 {
+		return nil, rsTakeError(oErr, "encode data framing")
+	}
+	packed := rsTakeBytes(outPacked)
+	var frags [][]byte
+	off := 0
+	for off+4 <= len(packed) {
+		n := int(binary.LittleEndian.Uint32(packed[off : off+4]))
+		off += 4
+		if off+n > len(packed) {
+			break
+		}
+		frags = append(frags, append([]byte{}, packed[off:off+n]...))
+		off += n
+	}
+	return frags, nil
+}
+
+func (f *dataChannelFraming) rsDecode(payload []byte) ([]byte, bool, error) {
+	f.access.Lock()
+	defer f.access.Unlock()
+	c := f.ensureFramingCoreLocked()
+	pp, pl := rsBytesPtr(payload)
+	var complete C.uint8_t
+	var outBuf, oErr C.HiddifyBuf
+	rc := C.hiddify_ovpn_framing_decode(
+		c.h,
+		pp,
+		pl,
+		C.int64_t(time.Now().UnixNano()),
+		&complete,
+		&outBuf,
+		&oErr,
+	)
+	runtime.KeepAlive(c)
+	if rc != 0 {
+		return nil, false, rsTakeError(oErr, "decode data framing")
+	}
+	if complete == 0 {
+		return nil, false, nil
+	}
+	res := rsTakeBytes(outBuf)
+	if res == nil {
+		res = []byte{}
+	}
+	return res, true, nil
+}
+
+func decompressLZ4Block(compressedBlock []byte) ([]byte, error) {
+	ip, il := rsBytesPtr(compressedBlock)
+	var out, oErr C.HiddifyBuf
+	if C.hiddify_ovpn_lz4_decompress_block(ip, il, &out, &oErr) != 0 {
+		return nil, rsTakeError(oErr, "lz4 block decompression failed")
+	}
+	return rsTakeBytes(out), nil
+}
+
+type mssClamp struct {
+	enabled            bool
+	maximumSegmentSize uint16
+}
+
+func (c mssClamp) Apply(packet []byte) []byte {
+	if !c.enabled || len(packet) == 0 {
+		return packet
+	}
+	clonedPacket := append([]byte{}, packet...)
+	if !c.ApplyInPlace(clonedPacket) {
+		return packet
+	}
+	return clonedPacket
+}
+
+func (c mssClamp) ApplyInPlace(packet []byte) bool {
+	if !c.enabled || len(packet) == 0 {
+		return false
+	}
+	return C.hiddify_ovpn_mss_clamp_in_place(
+		(*C.uint8_t)(unsafe.Pointer(&packet[0])),
+		C.size_t(len(packet)),
+		C.uint16_t(c.maximumSegmentSize),
+	) != 0
 }
