@@ -5,8 +5,7 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 
-	"github.com/anchore/go-lzo"
-	"github.com/pierrec/lz4/v4"
+	"github.com/pierrec/lz4/v4" //H
 )
 
 const (
@@ -107,18 +106,7 @@ func (f *dataChannelFraming) recordLZOCompression(totalBytes int, compressedByte
 }
 
 func decompressLZOBlock(compressedBlock []byte) ([]byte, error) {
-	if len(compressedBlock) == 0 {
-		return nil, E.New("empty lzo block")
-	}
-	decompressedBuffer := make([]byte, openVPNLZOMaxDecompressedSize)
-	decompressedLength, err := lzo.Decompress(compressedBlock, decompressedBuffer)
-	if err != nil {
-		return nil, E.Cause(err, "decompress lzo block")
-	}
-	if decompressedLength <= 0 {
-		return nil, E.New("lzo block decompression produced empty output")
-	}
-	return append([]byte{}, decompressedBuffer[:decompressedLength]...), nil
+	return rsDecompressLZOBlock(compressedBlock, openVPNLZOMaxDecompressedSize) //H
 }
 
 // Upstream compv2_escape_data_ifneeded escapes a leading 0x50 indicator.

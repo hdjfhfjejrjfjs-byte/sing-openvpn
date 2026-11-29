@@ -16,6 +16,7 @@ type dataChannelFraming struct {
 	lzoAdaptiveCompressedBytes int
 
 	access                   sync.Mutex
+	fragCore                 *rsFragmentHandle //H
 	outgoingSequence         int
 	incomingBySequence       map[int]*incomingFragmentBuffer
 	incomingBytes            int
