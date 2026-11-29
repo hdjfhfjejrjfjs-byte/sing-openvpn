@@ -104,7 +104,10 @@ func (s *tlsPeerSession) handleIncomingDataPackets(packets []*proto.Packet) {
 		s.hooks.deliverIncomingBuffers(decodedPayloads, batchCodec, batchPacketHeaderSize)
 		decodedPayloads = decodedPayloads[:0]
 	}
-	for _, packet := range packets {
+	var predecoded []rsDecodedIncomingEntry //H
+	predecodedStart := -1                   //H
+	for idx := 0; idx < len(packets); idx++ { //H
+		packet := packets[idx] //H
 		if packet == nil {
 			continue
 		}
@@ -112,6 +115,22 @@ func (s *tlsPeerSession) handleIncomingDataPackets(packets []*proto.Packet) {
 		if receiveCodec == nil {
 			continue
 		}
+		if predecodedStart < 0 || idx-predecodedStart >= len(predecoded) { //H
+			predecoded = nil //H
+			predecodedStart = -1 //H
+			if idx+1 < len(packets) { //H
+				runEnd := idx + 1 //H
+				for runEnd < len(packets) && packets[runEnd] != nil && s.selectReceiveCodec(packets[runEnd].KeyID) == receiveCodec { //H
+					runEnd++ //H
+				} //H
+				if runEnd-idx > 1 { //H
+					if entries, ok := rsDecodeIncomingRun(receiveCodec, packets[idx:runEnd], s.hooks.incomingPacketHeadroom(), s.packetConnection.ConnectionOriented()); ok { //H
+						predecoded = entries //H
+						predecodedStart = idx //H
+					} //H
+				} //H
+			} //H
+		} //H
 		packetHeaderSize := s.dataPacketHeaderSize(packet.Opcode)
 		if len(decodedPayloads) > 0 && (receiveCodec != batchCodec || packetHeaderSize != batchPacketHeaderSize) {
 			flushDecodedPayloads()
@@ -126,8 +145,25 @@ func (s *tlsPeerSession) handleIncomingDataPackets(packets []*proto.Packet) {
 		if readCounterObserver != nil {
 			readCounterObserver(packet.KeyID, accountedBytes)
 		}
-		packetID, decodedPayload, err := receiveCodec.DecodeBuffer(aadPrefix, packet.Payload, s.hooks.incomingPacketHeadroom())
+		var packetID uint32 //H
+		var decodedPayload *buf.Buffer //H
+		var err error //H
+		if predecoded != nil && idx-predecodedStart < len(predecoded) { //H
+			e := predecoded[idx-predecodedStart] //H
+			packetID, decodedPayload, err = e.packetID, e.payload, e.err //H
+		} else { //H
+			packetID, decodedPayload, err = receiveCodec.DecodeBuffer(aadPrefix, packet.Payload, s.hooks.incomingPacketHeadroom()) //H
+		} //H
 		if err != nil {
+			if predecoded != nil { //H
+				for k := idx - predecodedStart + 1; k < len(predecoded); k++ { //H
+					if predecoded[k].payload != nil { //H
+						predecoded[k].payload.Release() //H
+					} //H
+				} //H
+				predecoded = nil //H
+				predecodedStart = -1 //H
+			} //H
 			if s.hooks.logDroppedIncomingPacket != nil {
 				s.hooks.logDroppedIncomingPacket(err)
 			}
@@ -441,50 +477,54 @@ func (s *tlsPeerSession) writeDataPacketsLocked(payloads [][]byte) error {
 	if err != nil {
 		return err
 	}
-	encodedPackets := make([]tlsOutgoingDataPacket, 0, preparedPacketCount)
-	lastEncodedPacket := make([]int, len(payloads))
-	for i := range lastEncodedPacket {
-		lastEncodedPacket[i] = -1
-	}
-	completedPayloads := 0
-	var encodeErr error
-	dataPacketIndex := 0
-	for i, outgoingPayloads := range preparedPayloads {
-		for _, outgoingPayload := range outgoingPayloads {
-			packetID := uint32(dataPacketIDs[dataPacketIndex])
-			dataPacketIndex++
-			var encodedPayload []byte
-			encodedPayload, encodeErr = sendCodec.Encode(packetID, aadPrefix, outgoingPayload)
-			if encodeErr != nil {
-				break
-			}
-			dataPacket := proto.NewPacket(outgoingOpcode, currentKeyID, encodedPayload)
-			if outgoingOpcode == proto.OpcodeDataV2 {
-				encodedPeerID := *peerID & 0x00ffffff
-				dataPacket.PeerID = proto.PeerID{
-					byte(encodedPeerID >> 16),
-					byte(encodedPeerID >> 8),
-					byte(encodedPeerID),
+	encodedPackets, lastEncodedPacket, completedPayloads, usedRust, encodeErr := rsEncodeOutgoingPackets( //H
+		sendCodec, outgoingOpcode, currentKeyID, aadPrefix, dataPacketIDs, preparedPayloads, preparedPacketCount, //H
+	) //H
+	if !usedRust { //H
+		encodedPackets = make([]tlsOutgoingDataPacket, 0, preparedPacketCount)
+		lastEncodedPacket = make([]int, len(payloads))
+		for i := range lastEncodedPacket {
+			lastEncodedPacket[i] = -1
+		}
+		completedPayloads = 0
+		dataPacketIndex := 0
+		for i, outgoingPayloads := range preparedPayloads {
+			for _, outgoingPayload := range outgoingPayloads {
+				packetID := uint32(dataPacketIDs[dataPacketIndex])
+				dataPacketIndex++
+				var encodedPayload []byte
+				encodedPayload, encodeErr = sendCodec.Encode(packetID, aadPrefix, outgoingPayload)
+				if encodeErr != nil {
+					break
 				}
+				dataPacket := proto.NewPacket(outgoingOpcode, currentKeyID, encodedPayload)
+				if outgoingOpcode == proto.OpcodeDataV2 {
+					encodedPeerID := *peerID & 0x00ffffff
+					dataPacket.PeerID = proto.PeerID{
+						byte(encodedPeerID >> 16),
+						byte(encodedPeerID >> 8),
+						byte(encodedPeerID),
+					}
+				}
+				var rawPacket []byte
+				rawPacket, encodeErr = dataPacket.Bytes()
+				if encodeErr != nil {
+					break
+				}
+				encodedPackets = append(encodedPackets, tlsOutgoingDataPacket{
+					rawPayload:     rawPacket,
+					packetID:       packetID,
+					aeadBlockBytes: len(encodedPayload) + len(aadPrefix),
+					accountedBytes: len(rawPacket),
+				})
+				lastEncodedPacket[i] = len(encodedPackets) - 1
 			}
-			var rawPacket []byte
-			rawPacket, encodeErr = dataPacket.Bytes()
 			if encodeErr != nil {
 				break
 			}
-			encodedPackets = append(encodedPackets, tlsOutgoingDataPacket{
-				rawPayload:     rawPacket,
-				packetID:       packetID,
-				aeadBlockBytes: len(encodedPayload) + len(aadPrefix),
-				accountedBytes: len(rawPacket),
-			})
-			lastEncodedPacket[i] = len(encodedPackets) - 1
+			completedPayloads++
 		}
-		if encodeErr != nil {
-			break
-		}
-		completedPayloads++
-	}
+	} //H
 	rawPackets := make([][]byte, len(encodedPackets))
 	for i, encodedPacket := range encodedPackets {
 		rawPackets[i] = encodedPacket.rawPayload
@@ -582,50 +622,59 @@ func (s *tlsPeerSession) writeDataPacketBuffersLocked(payloads []*buf.Buffer) er
 		}
 		return err
 	}
-	encodedPackets := make([]tlsOutgoingDataBuffer, 0, preparedPacketCount)
-	lastEncodedPacket := make([]int, len(payloads))
-	for i := range lastEncodedPacket {
-		lastEncodedPacket[i] = -1
-	}
-	dataPacketIndex := 0
-	for i, outgoingPayloads := range preparedPayloads {
-		for j, outgoingPayload := range outgoingPayloads {
-			packetID := uint32(dataPacketIDs[dataPacketIndex])
-			dataPacketIndex++
-			requiredHeadroom := packetHeaderSize + 4 + tlsDataAEADTagSize
-			if outgoingPayload.Start() < requiredHeadroom || outgoingPayload.FreeLen() < tlsDataAEADTagSize {
-				newPayload := buf.NewSize(requiredHeadroom + outgoingPayload.Len() + tlsDataAEADTagSize)
-				newPayload.Resize(requiredHeadroom, 0)
-				_, _ = newPayload.Write(outgoingPayload.Bytes())
-				outgoingPayload.Release()
-				outgoingPayload = newPayload
-			}
-			encodedPayload, encodeErr := sendCodec.EncodeBuffer(packetID, aadPrefix, outgoingPayload)
-			if encodeErr != nil {
-				buf.ReleaseMulti(outgoingPayloads[j+1:])
-				for _, remainingPayloads := range preparedPayloads[i+1:] {
-					buf.ReleaseMulti(remainingPayloads)
-				}
-				for _, encodedPacket := range encodedPackets {
-					encodedPacket.buffer.Release()
-				}
-				return encodeErr
-			}
-			aeadBlockBytes := encodedPayload.Len() + len(aadPrefix)
-			if outgoingOpcode == proto.OpcodeDataV2 {
-				copy(encodedPayload.ExtendHeader(len(aadPrefix)), aadPrefix)
-			} else {
-				encodedPayload.ExtendHeader(1)[0] = byte((uint8(outgoingOpcode) << 3) | (currentKeyID & 0x07))
-			}
-			encodedPackets = append(encodedPackets, tlsOutgoingDataBuffer{
-				buffer:         encodedPayload,
-				packetID:       packetID,
-				aeadBlockBytes: aeadBlockBytes,
-				accountedBytes: encodedPayload.Len(),
-			})
-			lastEncodedPacket[i] = len(encodedPackets) - 1
+	encodedPackets, lastEncodedPacket, usedRust, encodeErr := rsEncodeOutgoingBuffers( //H
+		sendCodec, outgoingOpcode, currentKeyID, aadPrefix, dataPacketIDs, preparedPayloads, preparedPacketCount, //H
+	) //H
+	if usedRust { //H
+		if encodeErr != nil { //H
+			return encodeErr //H
+		} //H
+	} else { //H
+		encodedPackets = make([]tlsOutgoingDataBuffer, 0, preparedPacketCount)
+		lastEncodedPacket = make([]int, len(payloads))
+		for i := range lastEncodedPacket {
+			lastEncodedPacket[i] = -1
 		}
-	}
+		dataPacketIndex := 0
+		for i, outgoingPayloads := range preparedPayloads {
+			for j, outgoingPayload := range outgoingPayloads {
+				packetID := uint32(dataPacketIDs[dataPacketIndex])
+				dataPacketIndex++
+				requiredHeadroom := packetHeaderSize + 4 + tlsDataAEADTagSize
+				if outgoingPayload.Start() < requiredHeadroom || outgoingPayload.FreeLen() < tlsDataAEADTagSize {
+					newPayload := buf.NewSize(requiredHeadroom + outgoingPayload.Len() + tlsDataAEADTagSize)
+					newPayload.Resize(requiredHeadroom, 0)
+					_, _ = newPayload.Write(outgoingPayload.Bytes())
+					outgoingPayload.Release()
+					outgoingPayload = newPayload
+				}
+				encodedPayload, encodeErr := sendCodec.EncodeBuffer(packetID, aadPrefix, outgoingPayload)
+				if encodeErr != nil {
+					buf.ReleaseMulti(outgoingPayloads[j+1:])
+					for _, remainingPayloads := range preparedPayloads[i+1:] {
+						buf.ReleaseMulti(remainingPayloads)
+					}
+					for _, encodedPacket := range encodedPackets {
+						encodedPacket.buffer.Release()
+					}
+					return encodeErr
+				}
+				aeadBlockBytes := encodedPayload.Len() + len(aadPrefix)
+				if outgoingOpcode == proto.OpcodeDataV2 {
+					copy(encodedPayload.ExtendHeader(len(aadPrefix)), aadPrefix)
+				} else {
+					encodedPayload.ExtendHeader(1)[0] = byte((uint8(outgoingOpcode) << 3) | (currentKeyID & 0x07))
+				}
+				encodedPackets = append(encodedPackets, tlsOutgoingDataBuffer{
+					buffer:         encodedPayload,
+					packetID:       packetID,
+					aeadBlockBytes: aeadBlockBytes,
+					accountedBytes: encodedPayload.Len(),
+				})
+				lastEncodedPacket[i] = len(encodedPackets) - 1
+			}
+		}
+	} //H
 	packetBuffers := make([]*buf.Buffer, len(encodedPackets))
 	for i, encodedPacket := range encodedPackets {
 		packetBuffers[i] = encodedPacket.buffer
