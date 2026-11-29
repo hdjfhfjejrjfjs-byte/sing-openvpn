@@ -1,0 +1,51 @@
+[package]
+name = "sing-openvpn"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "OpenVPN client and server protocol implementation in Rust (1:1 port of sing-openvpn)"
+
+[features]
+default = []
+vendored-openssl = ["openssl/vendored"]
+
+[dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+aria = "0.1"
+base64 = "0.22"
+blowfish = "0.9"
+bytes = "1"
+camellia = "0.1"
+cast5 = "0.11"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+cfb-mode = "0.8"
+chacha20poly1305 = "0.10"
+cipher = { version = "0.4", features = ["alloc", "block-padding"] }
+ctr = "0.9"
+des = "0.8"
+digest = "0.10"
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+hex = "0.4"
+hmac = "0.12"
+libc = "0.2"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+md-5 = "0.10"
+ofb = "0.6"
+openssl = "0.10"
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+p521 = { version = "0.13", features = ["ecdsa"] }
+rand = "0.8"
+ripemd = "0.1"
+rsa = { version = "0.9", features = ["sha2"] }
+sha1 = "0.10"
+sha2 = "0.10"
+sm4 = "0.5"
+subtle = "2"
+thiserror = "2"
+x509-parser = "0.16"
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = "3"

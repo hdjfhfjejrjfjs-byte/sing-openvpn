@@ -8,30 +8,20 @@ on:
 permissions:
   contents: read
 
-env:
-  GOTOOLCHAIN: local
-
 jobs:
   test:
     name: test
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        go-version:
-          - '~1.26'
-          - '~1.25'
-
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: ${{ matrix.go-version }}
-          cache: true
+      - name: Install OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Ensure TUN device
         run: |
@@ -42,4 +32,4 @@ jobs:
           sudo chmod 0666 /dev/net/tun
 
       - name: Run tests
-        run: make test
+        run: cargo test --all-targets
