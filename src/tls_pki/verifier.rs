@@ -1599,13 +1599,13 @@ fn strip_optional_pem_headers(mut body: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use openssl::asn1::{Asn1Integer, Asn1Time};
-    use openssl::bn::BigNum;
-    use openssl::hash::MessageDigest;
-    use openssl::pkey::PKey;
-    use openssl::rsa::Rsa;
-    use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
-    use openssl::x509::{X509Builder, X509NameBuilder};
+    use rama_boring::asn1::{Asn1Integer, Asn1Time};
+    use rama_boring::bn::BigNum;
+    use rama_boring::hash::MessageDigest;
+    use rama_boring::pkey::PKey;
+    use rama_boring::rsa::Rsa;
+    use rama_boring::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
+    use rama_boring::x509::{X509Builder, X509NameBuilder};
     use rcgen::{
         BasicConstraints as RcgenBC, CertificateParams, CertificateRevocationListParams,
         ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams,
@@ -1643,7 +1643,7 @@ mod tests {
 
     fn resign_cert_der_pkcs1v15(
         cert_der: &[u8],
-        signer_pkey: &PKey<openssl::pkey::Private>,
+        signer_pkey: &PKey<rama_boring::pkey::Private>,
         alg: TestRsaSigAlg,
     ) -> Vec<u8> {
         if alg == TestRsaSigAlg::Sha256 {
@@ -1690,7 +1690,7 @@ mod tests {
         new_tbs_inner.extend_from_slice(rem_after_sig_alg);
         let new_tbs_der = der_wrap(0x30, &new_tbs_inner);
 
-        let pkcs8 = signer_pkey.private_key_to_pkcs8().unwrap();
+        let pkcs8 = signer_pkey.private_key_to_der_pkcs8().unwrap();
         let rsa_priv = RsaPrivateKey::from_pkcs8_der(&pkcs8).unwrap();
         let digest_bytes: Vec<u8> = if is_md5 {
             md5::Md5::digest(&new_tbs_der).to_vec()
@@ -1760,10 +1760,10 @@ mod tests {
     fn build_openssl_rsa_cert(
         cn: &str,
         bits: u32,
-        issuer_name_cert: Option<(&openssl::x509::X509, &PKey<openssl::pkey::Private>)>,
+        issuer_name_cert: Option<(&rama_boring::x509::X509, &PKey<rama_boring::pkey::Private>)>,
         sig_alg: TestRsaSigAlg,
         is_ca: bool,
-    ) -> (Vec<u8>, openssl::x509::X509, PKey<openssl::pkey::Private>) {
+    ) -> (Vec<u8>, rama_boring::x509::X509, PKey<rama_boring::pkey::Private>) {
         let rsa = Rsa::generate(bits).unwrap();
         let pkey = PKey::from_rsa(rsa).unwrap();
         let mut name_builder = X509NameBuilder::new().unwrap();
@@ -1789,21 +1789,21 @@ mod tests {
 
         if is_ca {
             let bc = BasicConstraints::new().critical().ca().build().unwrap();
-            builder.append_extension(bc).unwrap();
+            builder.append_extension(&bc).unwrap();
             let ku = KeyUsage::new().key_cert_sign().crl_sign().build().unwrap();
-            builder.append_extension(ku).unwrap();
+            builder.append_extension(&ku).unwrap();
         } else {
             let ku = KeyUsage::new().digital_signature().build().unwrap();
-            builder.append_extension(ku).unwrap();
+            builder.append_extension(&ku).unwrap();
             let eku = ExtendedKeyUsage::new().server_auth().build().unwrap();
-            builder.append_extension(eku).unwrap();
+            builder.append_extension(&eku).unwrap();
         }
 
         let sign_key = issuer_name_cert.map(|(_, k)| k).unwrap_or(&pkey);
         builder.sign(sign_key, MessageDigest::sha256()).unwrap();
         let built = builder.build();
         let final_der = resign_cert_der_pkcs1v15(&built.to_der().unwrap(), sign_key, sig_alg);
-        let final_x509 = openssl::x509::X509::from_der(&final_der).unwrap();
+        let final_x509 = rama_boring::x509::X509::from_der(&final_der).unwrap();
         (final_der, final_x509, pkey)
     }
 

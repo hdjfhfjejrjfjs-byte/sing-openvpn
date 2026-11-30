@@ -7,7 +7,6 @@ description = "OpenVPN client and server protocol implementation in Rust (1:1 po
 
 [features]
 default = []
-vendored-openssl = ["openssl/vendored"]
 
 [dependencies]
 aes = "0.8"
@@ -32,18 +31,20 @@ libc = "0.2"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 md-5 = "0.10"
 ofb = "0.6"
-openssl = "0.10"
 p256 = { version = "0.13", features = ["ecdsa"] }
 p384 = { version = "0.13", features = ["ecdsa"] }
 p521 = { version = "0.13", features = ["ecdsa"] }
+rama-boring = "0.9"
 rand = "0.8"
 ripemd = "0.1"
 rsa = { version = "0.9", features = ["sha2"] }
 sha1 = "0.10"
 sha2 = "0.10"
+sing = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing.git", branch = "v5" }
 sm4 = "0.5"
 subtle = "2"
 thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 x509-parser = "0.16"
 
 [dev-dependencies]

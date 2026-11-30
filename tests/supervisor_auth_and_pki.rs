@@ -14,13 +14,13 @@ use common::{
     test_outbound_queue_factory, try_echo_client_through_server, wait_for_client_ifconfig,
     wait_for_client_ready,
 };
-use openssl::asn1::Asn1Time;
-use openssl::bn::{BigNum, MsbOption};
-use openssl::hash::MessageDigest;
-use openssl::pkey::PKey;
-use openssl::rsa::Rsa;
-use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
-use openssl::x509::{X509Builder, X509NameBuilder};
+use rama_boring::asn1::Asn1Time;
+use rama_boring::bn::{BigNum, MsbOption};
+use rama_boring::hash::MessageDigest;
+use rama_boring::pkey::PKey;
+use rama_boring::rsa::Rsa;
+use rama_boring::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
+use rama_boring::x509::{X509, X509Builder, X509NameBuilder};
 use sing_openvpn::auth::parse_scrv1_password;
 use sing_openvpn::context::Context;
 use sing_openvpn::control::{
@@ -1090,7 +1090,7 @@ fn end_to_end_pki_rejects_verify_x509_name_mismatch_and_peer_fingerprint_mismatc
 
         // Matching peer_fingerprint WITHOUT CA succeeds!
         let srv_pem = std::fs::read(pki_fixture_material_path("server.crt").path).unwrap();
-        let srv_x509 = openssl::x509::X509::from_pem(&srv_pem).unwrap();
+        let srv_x509 = X509::from_pem(&srv_pem).unwrap();
         let fp_bytes = srv_x509.digest(MessageDigest::sha256()).unwrap();
         let good_fp: String = fp_bytes.iter().map(|b| format!("{b:02x}")).collect();
 
@@ -1225,11 +1225,11 @@ fn generate_server_only_client_pki() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec
         .set_not_after(&Asn1Time::days_from_now(365).unwrap())
         .unwrap();
     ca_builder
-        .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+        .append_extension(&BasicConstraints::new().critical().ca().build().unwrap())
         .unwrap();
     ca_builder
         .append_extension(
-            KeyUsage::new()
+            &KeyUsage::new()
                 .critical()
                 .key_cert_sign()
                 .crl_sign()
@@ -1259,10 +1259,10 @@ fn generate_server_only_client_pki() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec
             .unwrap();
         b.set_not_after(&Asn1Time::days_from_now(365).unwrap())
             .unwrap();
-        b.append_extension(BasicConstraints::new().build().unwrap())
+        b.append_extension(&BasicConstraints::new().build().unwrap())
             .unwrap();
         b.append_extension(
-            KeyUsage::new()
+            &KeyUsage::new()
                 .critical()
                 .digital_signature()
                 .key_encipherment()
@@ -1271,7 +1271,7 @@ fn generate_server_only_client_pki() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec
         )
         .unwrap();
         // Both certs get ONLY serverAuth EKU -> bad for a client when remote_certificate_tls="client"!
-        b.append_extension(ExtendedKeyUsage::new().server_auth().build().unwrap())
+        b.append_extension(&ExtendedKeyUsage::new().server_auth().build().unwrap())
             .unwrap();
         b.sign(&ca_key, MessageDigest::sha256()).unwrap();
         (

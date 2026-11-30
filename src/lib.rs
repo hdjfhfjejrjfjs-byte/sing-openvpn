@@ -16,6 +16,7 @@ pub mod net_io;
 pub mod options;
 pub mod proto;
 pub mod server;
+pub mod sing_compat;
 pub mod tls_pki;
 pub mod tunnel;
 

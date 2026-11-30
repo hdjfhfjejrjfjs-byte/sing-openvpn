@@ -640,8 +640,8 @@ impl From<io::Error> for Error {
     }
 }
 
-impl From<openssl::error::ErrorStack> for Error {
-    fn from(err: openssl::error::ErrorStack) -> Self {
+impl From<rama_boring::error::ErrorStack> for Error {
+    fn from(err: rama_boring::error::ErrorStack) -> Self {
         Self::new(ErrorKind::Tls, err.to_string())
     }
 }

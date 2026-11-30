@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use openssl::ssl::SslStream;
+use rama_boring::ssl::SslStream;
 
 use crate::buffer::PacketBuffer;
 use crate::control::{

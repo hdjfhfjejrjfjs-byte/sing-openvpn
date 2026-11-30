@@ -3,14 +3,16 @@ use std::fs;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use openssl::ex_data::Index;
-use openssl::pkey::PKey;
-use openssl::ssl::{
+use rama_boring::ex_data::Index;
+use rama_boring::pkey::PKey;
+use rama_boring::ssl::{
     ErrorCode, HandshakeError, Ssl, SslAcceptor, SslConnector, SslContextBuilder, SslMethod,
     SslOptions, SslRef, SslStream, SslVerifyMode, SslVersion,
 };
-use openssl::x509::store::X509StoreBuilder;
-use openssl::x509::{X509, X509StoreContext, X509StoreContextRef, X509VerifyResult};
+use rama_boring::x509::store::X509StoreBuilder;
+use rama_boring::x509::{
+    X509, X509StoreContext, X509StoreContextRef, X509VerifyError,
+};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::options::{ClientOptions, Material, ServerOptions};
@@ -408,7 +410,6 @@ pub fn build_tls_client_config(options: &ClientOptions) -> Result<TlsClientConfi
         &cert_profile,
         false,
     )?;
-    builder.set_security_level(0);
     builder.set_verify_callback(SslVerifyMode::PEER, make_verify_callback(verifier.clone()));
 
     Ok(TlsClientConfig {
@@ -470,7 +471,6 @@ pub fn build_tls_server_config(options: &ServerOptions) -> Result<TlsServerConfi
         &cert_profile,
         true,
     )?;
-    builder.set_security_level(0);
 
     let verifier = Arc::new(PeerCertificateVerifier::new(
         PeerCertificateVerifierOptions {
@@ -518,10 +518,6 @@ fn configure_common_ssl_context(
     tls_cipher_suites: &[TlsCipherSuite],
     tls_groups: &[TlsGroup],
 ) -> Result<()> {
-    // Allow TLS 1.0/1.1, RSA-1024, SHA-1, and MD5 at OpenSSL's record/handshake layer;
-    // `PeerCertificateVerifier` enforces the configured `--tls-cert-profile`.
-    builder.set_security_level(0);
-
     let empty_store = X509StoreBuilder::new()?.build();
     builder.set_cert_store(empty_store);
 
@@ -535,21 +531,19 @@ fn configure_common_ssl_context(
     builder.set_max_proto_version(tls_version_max)?;
 
     if tls_cipher_suites.is_empty() {
-        builder.set_cipher_list("DEFAULT:@SECLEVEL=0")?;
+        builder.set_cipher_list("ALL:DEFAULT")?;
     } else {
         let joined = tls_cipher_suites
             .iter()
             .map(|s| s.openssl_name)
             .collect::<Vec<_>>()
             .join(":");
-        let cipher_list = format!("@SECLEVEL=0:{joined}");
-        builder.set_cipher_list(&cipher_list)?;
+        builder.set_cipher_list(&joined)?;
     }
 
     if !tls_groups.is_empty() {
         configure_openssl_groups(builder, tls_groups)?;
     }
-    builder.set_security_level(0);
     Ok(())
 }
 
@@ -559,11 +553,11 @@ fn configure_openssl_groups(builder: &mut SslContextBuilder, groups: &[TlsGroup]
         .map(|g| g.openssl_name())
         .collect::<Vec<_>>()
         .join(":");
-    if builder.set_groups_list(&primary).is_ok() {
+    if builder.set_curves_list(&primary).is_ok() {
         return Ok(());
     }
 
-    // Graceful fallback when local OpenSSL (< 3.5) does not yet know `X25519MLKEM768`.
+    // Graceful fallback when local BoringSSL maps `X25519MLKEM768` under Kyber or X25519.
     if groups.contains(&TlsGroup::X25519MLKEM768) {
         let hybrid_alt = groups
             .iter()
@@ -573,7 +567,7 @@ fn configure_openssl_groups(builder: &mut SslContextBuilder, groups: &[TlsGroup]
             })
             .collect::<Vec<_>>()
             .join(":");
-        if builder.set_groups_list(&hybrid_alt).is_ok() {
+        if builder.set_curves_list(&hybrid_alt).is_ok() {
             return Ok(());
         }
 
@@ -589,11 +583,11 @@ fn configure_openssl_groups(builder: &mut SslContextBuilder, groups: &[TlsGroup]
             }
         }
         let fallback_list = fallback_names.join(":");
-        builder.set_groups_list(&fallback_list)?;
+        builder.set_curves_list(&fallback_list)?;
         return Ok(());
     }
 
-    builder.set_groups_list(&primary)?;
+    builder.set_curves_list(&primary)?;
     Ok(())
 }
 
@@ -652,7 +646,7 @@ fn make_verify_callback(
 ) -> impl Fn(bool, &mut X509StoreContextRef) -> bool + 'static + Send + Sync {
     move |_preverify_ok: bool, store_ctx: &mut X509StoreContextRef| -> bool {
         let Ok(ssl_idx) = store_ctx_ssl_index() else {
-            store_ctx.set_error(X509VerifyResult::APPLICATION_VERIFICATION);
+            store_ctx.set_error(Err(X509VerifyError::APPLICATION_VERIFICATION));
             return false;
         };
         let evaluation: std::result::Result<bool, Error> = (|| {
@@ -689,11 +683,11 @@ fn make_verify_callback(
 
         match evaluation {
             Ok(true) => {
-                store_ctx.set_error(X509VerifyResult::OK);
+                store_ctx.set_error(Ok(()));
                 true
             }
             _ => {
-                store_ctx.set_error(X509VerifyResult::APPLICATION_VERIFICATION);
+                store_ctx.set_error(Err(X509VerifyError::APPLICATION_VERIFICATION));
                 false
             }
         }
@@ -749,7 +743,7 @@ pub fn prepare_client_ssl(connector: &SslConnector) -> Result<Ssl> {
         .configure()?
         .use_server_name_indication(false)
         .verify_hostname(false)
-        .into_ssl("")?;
+        .into_ssl(None)?;
     ssl.set_ex_data(idx, Mutex::new(HandshakeVerifyState::default()));
     Ok(ssl)
 }

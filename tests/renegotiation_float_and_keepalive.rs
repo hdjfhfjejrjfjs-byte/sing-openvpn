@@ -12,13 +12,13 @@ use common::{
     reserve_listen_address, test_outbound_queue_factory, wait_for_client_ifconfig,
     wait_for_client_ready,
 };
-use openssl::asn1::Asn1Time;
-use openssl::bn::{BigNum, MsbOption};
-use openssl::hash::MessageDigest;
-use openssl::pkey::PKey;
-use openssl::rsa::Rsa;
-use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
-use openssl::x509::{X509Builder, X509NameBuilder};
+use rama_boring::asn1::Asn1Time;
+use rama_boring::bn::{BigNum, MsbOption};
+use rama_boring::hash::MessageDigest;
+use rama_boring::pkey::PKey;
+use rama_boring::rsa::Rsa;
+use rama_boring::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
+use rama_boring::x509::{X509Builder, X509NameBuilder};
 use sing_openvpn::context::Context;
 use sing_openvpn::net_io::{TransportConn, TransportPacketConn, UdpTransportPacketConn};
 use sing_openvpn::options::{
@@ -819,11 +819,11 @@ fn generate_two_client_pki() -> (
         .set_not_after(&Asn1Time::days_from_now(365).unwrap())
         .unwrap();
     ca_builder
-        .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+        .append_extension(&BasicConstraints::new().critical().ca().build().unwrap())
         .unwrap();
     ca_builder
         .append_extension(
-            KeyUsage::new()
+            &KeyUsage::new()
                 .critical()
                 .key_cert_sign()
                 .crl_sign()
@@ -853,11 +853,11 @@ fn generate_two_client_pki() -> (
             .unwrap();
         b.set_not_after(&Asn1Time::days_from_now(365).unwrap())
             .unwrap();
-        b.append_extension(BasicConstraints::new().build().unwrap())
+        b.append_extension(&BasicConstraints::new().build().unwrap())
             .unwrap();
         if is_server {
             b.append_extension(
-                KeyUsage::new()
+                &KeyUsage::new()
                     .critical()
                     .digital_signature()
                     .key_encipherment()
@@ -865,18 +865,18 @@ fn generate_two_client_pki() -> (
                     .unwrap(),
             )
             .unwrap();
-            b.append_extension(ExtendedKeyUsage::new().server_auth().build().unwrap())
+            b.append_extension(&ExtendedKeyUsage::new().server_auth().build().unwrap())
                 .unwrap();
         } else {
             b.append_extension(
-                KeyUsage::new()
+                &KeyUsage::new()
                     .critical()
                     .digital_signature()
                     .build()
                     .unwrap(),
             )
             .unwrap();
-            b.append_extension(ExtendedKeyUsage::new().client_auth().build().unwrap())
+            b.append_extension(&ExtendedKeyUsage::new().client_auth().build().unwrap())
                 .unwrap();
         }
         b.sign(&ca_key, MessageDigest::sha256()).unwrap();
