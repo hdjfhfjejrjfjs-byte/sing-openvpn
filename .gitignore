@@ -6,3 +6,8 @@
 /AGENT.md
 /target/
 /archive/
+
+# Standardized OS & build hygiene
+._*
+*.swp
+.idea/
